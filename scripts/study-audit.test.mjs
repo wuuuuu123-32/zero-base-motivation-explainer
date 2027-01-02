@@ -1,0 +1,123 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { auditSpoilers, auditNumbering, auditImages } from './study-audit.mjs';
+
+function mkTmp() {
+  return fs.mkdtempSync(path.join(os.tmpdir(), 'study-audit-test-'));
+}
+
+function write(dir, rel, text) {
+  const full = path.join(dir, rel);
+  fs.mkdirSync(path.dirname(full), { recursive: true });
+  fs.writeFileSync(full, text, 'utf8');
+  return full;
+}
+
+test('spoilers: catches secret parameter+answer & missing A/B pagebreak without echoing locked text', () => {
+  const d = mkTmp();
+  try {
+    write(d, '98.md', '已知电子动质量 m=5/4 m0 则速度 3/5 c\n');
+    write(d, 'D8.md', '三角形循环 A(p0,V0)->B(3p0,V0)->C(3p0,4V0)->A\n');
+    write(d, 'D10.md', '## Set A\n题1\n## Set B\n题2\n');
+    write(d, 'D10_ok.md', '## Set A\n题1\n<!-- pagebreak -->\n## Set B\n题2\n');
+
+    const res = auditSpoilers({
+      preExamFiles: ['98.md', 'D8.md'],
+      rules: [
+        { id: 'lock_rel', kind: 'combo', allOf: ['5/4 m0', '3/5 c'], windowLines: 2, severity: 'ERROR' },
+        { id: 'lock_rect', kind: 'exact', pattern: '母题 5-3', severity: 'ERROR' },
+      ],
+      requirePagebreaks: [
+        { file: 'D10.md', before: '## Set B', label: 'Set B' },
+        { file: 'D10_ok.md', before: '## Set B', label: 'Set B' },
+      ],
+    }, d);
+
+    assert.equal(res.ok, false);
+    assert.equal(res.summary.errors, 2); // lock_rel in 98.md + PAGEBREAK_MISSING in D10.md
+    const dumped = JSON.stringify(res);
+    assert.equal(dumped.includes('5/4 m0'), false, 'must NOT echo locked pattern in report');
+    assert.equal(dumped.includes('3/5 c'), false, 'must NOT echo locked answer in report');
+    assert.ok(res.findings.some((f) => f.file === 'D10.md' && f.rule === 'PAGEBREAK_MISSING'));
+    assert.ok(!res.findings.some((f) => f.file === 'D10_ok.md'));
+    assert.ok(!res.findings.some((f) => f.file === 'D8.md')); // rewritten triangle loop allowed
+  } finally {
+    fs.rmSync(d, { recursive: true, force: true });
+  }
+});
+
+test('numbering: catches deprecated IDs & mastery conflicts, allows scoped ① and explanatory notes', () => {
+  const d = mkTmp();
+  try {
+    write(d, '00.md', '官方推导① 压强公式\n拓展① X射线衍射\n注意：不再使用⑧⑨\n');
+    write(d, 'card_bad.md', '官方推导⑧ 普朗克极限必考\n谐振子零点能 必须默写\n');
+    write(d, 'D9.md', '谐振子零点能 无需掌握\n');
+
+    const res = auditNumbering({
+      files: ['00.md', 'card_bad.md', 'D9.md'],
+      scopes: [
+        {
+          id: 'official-deriv',
+          scopePrefix: '官方推导',
+          excludePrefix: '拓展',
+          deprecatedIds: ['⑧', '⑨'],
+          forbiddenPairs: [{ id: '⑦', wrongLabel: '薄膜干涉' }],
+        },
+      ],
+      masteryChecks: [
+        { topic: '谐振子零点能', mustTerms: ['必须默写'], skipTerms: ['无需掌握'] },
+      ],
+    }, d);
+
+    assert.equal(res.ok, false);
+    assert.equal(res.summary.errors, 2); // DEPRECATED_ID_ACTIVE + MASTERY_CONFLICT
+    assert.ok(res.findings.some((f) => f.file === 'card_bad.md' && f.rule === 'DEPRECATED_ID_ACTIVE'));
+    assert.ok(res.findings.some((f) => f.rule === 'MASTERY_CONFLICT'));
+    assert.ok(!res.findings.some((f) => f.file === '00.md'));
+  } finally {
+    fs.rmSync(d, { recursive: true, force: true });
+  }
+});
+
+test('images: allows wrapped single/multi-line raw-html & SVG, catches bare HTML, missing png, and PDF text leaks', () => {
+  const d = mkTmp();
+  try {
+    const imgPath = write(d, 'fig.png', 'fake');
+    const url = 'file:///' + imgPath.replace(/\\/g, '/');
+    const missUrl = 'file:///' + path.join(d, 'missing.png').replace(/\\/g, '/');
+    write(d, 'good.md', [
+      '<!-- raw-html-start -->',
+      `<div class="hw-fig"><img src="${url}"></div>`,
+      '<!-- raw-html-end -->',
+      `<!-- raw-html-start --><div class="hw-fig"><img src="${url}"></div><!-- raw-html-end -->`,
+      '<svg width="10" height="10"><circle cx="5" cy="5" r="2"/></svg>',
+    ].join('\n'));
+    write(d, 'bad.md', [
+      `<div class="hw-fig"><img src="${url}"></div>`,
+      '<!-- raw-html-start -->',
+      `<img src="${missUrl}">`,
+      '<!-- raw-html-end -->',
+    ].join('\n'));
+
+    const res = auditImages({
+      files: ['good.md', 'bad.md'],
+      pdfTexts: {
+        'good.pdf': '正常正文公式与图注',
+        'bad.pdf': '某处漏出 <img src="x"> 以及 [[FIG:7_1]] 和 <!-- expect: a.pdf | k -->',
+      },
+    }, d);
+
+    assert.equal(res.ok, false);
+    assert.ok(!res.findings.some((f) => f.file === 'good.md' || f.file === 'good.pdf'));
+    assert.ok(res.findings.some((f) => f.file === 'bad.md' && f.rule === 'UNWRAPPED_HTML_IMAGE'));
+    assert.ok(res.findings.some((f) => f.file === 'bad.md' && f.rule === 'MISSING_IMAGE_FILE'));
+    assert.ok(res.findings.some((f) => f.file === 'bad.pdf' && f.rule === 'LEAK_IMG_TAG'));
+    assert.ok(res.findings.some((f) => f.file === 'bad.pdf' && f.rule === 'LEAK_FIG_PLACEHOLDER'));
+    assert.ok(res.findings.some((f) => f.file === 'bad.pdf' && f.rule === 'LEAK_EXPECT_COMMENT'));
+  } finally {
+    fs.rmSync(d, { recursive: true, force: true });
+  }
+});

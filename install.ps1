@@ -13,7 +13,9 @@ $requiredScripts = @(
     'study-check.mjs',
     'study-check.test.mjs',
     'study-index.mjs',
-    'study-index.test.mjs'
+    'study-index.test.mjs',
+    'study-audit.mjs',
+    'study-audit.test.mjs'
 )
 
 foreach ($name in $requiredScripts) {
